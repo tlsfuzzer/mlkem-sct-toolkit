@@ -10,7 +10,7 @@ Generate test vectors as in main readme
 
 Run with:
 ```
-taskset --cpu-list 4 ./harness/nss/time_decapsulate -i test-dir/ciphers.bin -o test-dir/raw_times.bin -k ml-kem-768-dk.pem -n 1088
+taskset --cpu-list 4 ./harness/nss/time_decapsulate -i test-dir/ciphers.bin -s test-dir/shared_sec.bin -o test-dir/raw_times.bin -k ml-kem-768-dk.pem -n 1088
 ```
 
 Extract the data:

@@ -15,9 +15,10 @@
 #include "readpem.h"
 
 void help(char *name) {
-    printf("Usage: %s -i file -o file -k file -n num [-h]\n", name);
+    printf("Usage: %s -i file -s file -o file -k file -n num [-h]\n", name);
     printf("\n");
     printf(" -i file    File with concatenated ciphertexts to decrypt\n");
+    printf(" -s file    File with concatenated resulting secret keys\n");
     printf(" -o file    File where to write the time to decrypt the ciphertext\n");
     printf(" -k file    File with the RSA private key in PEM format\n");
     printf(" -n num     Length of individual ciphertexts in bytes\n");
@@ -123,13 +124,33 @@ uint64_t get_time_after() {
     return time_after;
 }
 
+#define SS_LEN 32
+
+void
+dumpItem(const char *label, const SECItem *item)
+{
+    int i;
+    printf("%s ", label);
+    if (item == NULL) {
+        printf("NULL\n");
+        return;
+    }
+    printf("(%d) ", item->len);
+    for (i=0; i < item->len; i++) {
+        printf("%02x", item->data[i]);
+    }
+    printf("\n");
+}
+
 int main(int argc, char *argv[]) {
     int result = 1, r_ret;
     size_t ciphertext_len = 0;
     FILE *fp;
     char *key_file_name = NULL, *in_file_name = NULL, *out_file_name = NULL;
-    int in_fd = -1, out_fd = -1;
+    char *in_ss_file_name = NULL;
+    int in_fd = -1, out_fd = -1, in_ss_fd = -1;
     SECItem ciphertext = { siBuffer, NULL, 0 };
+    SECItem expected_key = { siBuffer, NULL, 0 };
     SECKEYPrivateKey *pkey = NULL;
     PK11SymKey *outkey = NULL;
     SECStatus rv;
@@ -137,13 +158,16 @@ int main(int argc, char *argv[]) {
     int nsserr = 0;
     uint64_t time_before, time_after, time_diff;
 
-    while ((opt = getopt(argc, argv, "i:o:k:n:h")) != -1 ) {
+    while ((opt = getopt(argc, argv, "i:s:o:k:n:h")) != -1 ) {
         switch (opt) {
             case 'i':
                 in_file_name = optarg;
                 break;
             case 'o':
                 out_file_name = optarg;
+                break;
+            case 's':
+                in_ss_file_name = optarg;
                 break;
             case 'k':
                 key_file_name = optarg;
@@ -163,7 +187,8 @@ int main(int argc, char *argv[]) {
         }
     }
 
-    if (!in_file_name || !out_file_name || !key_file_name || !ciphertext_len) {
+    if (!in_file_name || !out_file_name || !key_file_name || !ciphertext_len ||
+        !in_ss_file_name ) {
         fprintf(stderr, "Missing parameters!\n");
         help(argv[0]);
         exit(1);
@@ -182,6 +207,11 @@ int main(int argc, char *argv[]) {
         goto err;
     }
 
+    in_ss_fd = open(in_ss_file_name, O_RDONLY);
+    if (in_ss_fd == -1) {
+        fprintf(stderr, "can't open input file %s\n", in_ss_file_name);
+        goto err;
+    }
 
     fprintf(stderr, "malloc(ciphertext)\n");
     ciphertext.data = malloc(ciphertext_len);
@@ -189,6 +219,12 @@ int main(int argc, char *argv[]) {
         goto err;
 
     ciphertext.len = ciphertext_len;
+
+    fprintf(stderr, "malloc(expected_key)\n");
+    expected_key.data = malloc(SS_LEN);
+    if (!expected_key.data)
+        goto err;
+    expected_key.len = SS_LEN;
 
     /* init NSS */
     fprintf(stderr, "Initialize NSS\n");
@@ -216,14 +252,21 @@ int main(int argc, char *argv[]) {
     fprintf(stderr, "Decrypting ciphertexts...\n");
 
     while ((r_ret = read(in_fd, ciphertext.data, ciphertext.len)) > 0) {
+        const SECItem *key_data = NULL;
         if (r_ret != ciphertext.len) {
             fprintf(stderr, "read less data than expected (truncated file?)\n");
             goto err;
         }
+        r_ret = read(in_ss_fd, expected_key.data, expected_key.len);
+        if (r_ret != expected_key.len) {
+            fprintf(stderr, "Shared secret file error (truncated file?)\n");
+            goto err;
+        }
+        /* dumpItem("ciphertext:", &ciphertext); */
 
         time_before = get_time_before();
 
-        rv= PK11_Decapsulate(pkey, &ciphertext, CKM_HKDF_DERIVE,
+        rv = PK11_Decapsulate(pkey, &ciphertext, CKM_HKDF_DERIVE,
                 PK11_ATTR_SESSION | PK11_ATTR_INSENSITIVE, CKF_DERIVE,
                 &outkey);
 
@@ -235,9 +278,17 @@ int main(int argc, char *argv[]) {
             goto err;
         }
 
-        if ( PK11_GetKeyLength(outkey) != 32) {
-            fprintf(stderr, "Unexpected plaintext length: %lu\n",
-                    PK11_GetKeyLength(outkey));
+        rv = PK11_ExtractKeyValue(outkey);
+        if (rv != SECSuccess) {
+            fprintf(stderr, "Coudn't extract key data\n");
+            PK11_FreeSymKey(outkey);
+            goto err;
+        }
+        key_data = PK11_GetKeyData(outkey);
+        if (SECITEM_CompareItem(key_data, &expected_key) != 0) {
+            fprintf(stderr, "Unexpected shared secret\n");
+            dumpItem(" outkey:", key_data);
+            dumpItem(" expkey:", &expected_key);
             PK11_FreeSymKey(outkey);
             goto err;
         }
@@ -270,10 +321,14 @@ int main(int argc, char *argv[]) {
     out:
     if (ciphertext.data)
         free(ciphertext.data);
+    if (expected_key.data)
+        free(expected_key.data);
     if (pkey)
         SECKEY_DestroyPrivateKey(pkey);
     if (in_fd >= 0)
         close(in_fd);
+    if (in_ss_fd >= 0)
+        close(in_ss_fd);
     if (out_fd >= 0)
         close(out_fd);
     return result;
